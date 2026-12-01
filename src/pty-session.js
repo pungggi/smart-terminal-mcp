@@ -1,6 +1,8 @@
 import * as pty from 'node-pty';
 import { randomUUID } from 'node:crypto';
-import { platform } from 'node:os';
+import { rmSync, writeFileSync } from 'node:fs';
+import { platform, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { stripAnsi } from './ansi.js';
 import { createThrottledMatcher } from './incremental-matcher.js';
 import { log } from './logger.js';
@@ -15,6 +17,20 @@ const BANNER_IDLE_MS = 500;
 /** How long waitForBanner waits for PSReadLine's read-loop signature before
  *  giving up and proceeding (soft timeout — old PS without PSReadLine). */
 const PSREADLINE_WAIT_MS = 10_000;
+/** How long Nushell sessions wait for reedline's prompt-ready mark (OSC 133;B)
+ *  before writing anyway (soft timeout — a custom prompt without OSC 133). */
+const NU_PROMPT_WAIT_MS = 10_000;
+/** How far back before the scan cursor _scanForMarkerLine looks for the start
+ *  of the current line (bounds rescans of one huge line, e.g. progress bars). */
+const MARKER_SCAN_LINE_CAP = 4096;
+/** exec({ onOutput }): how often the live output is re-parsed. */
+const STREAM_THROTTLE_MS = 100;
+/** After the exit-code marker, how long to wait for the cwd line that follows it. */
+const CWD_LINE_GRACE_MS = 500;
+/** The cwd line every wrapper prints after the marker (`__MCP_CWD_<path>__`). */
+const CWD_LINE = /(?:^|\n)\s*__MCP_CWD_.+__\s*(?:\r?\n|$)/;
+const OSC133_PROMPT_READY = '\x1b]133;B';
+const OSC133_COMMAND_START = '\x1b]133;C';
 export const DEFAULT_EXEC_MAX_LINES = 200;
 export const DEFAULT_EXEC_MAX_BYTES = 128 * 1024;
 /** Cap applied to any single output line: maxLines says nothing about line width,
@@ -209,8 +225,19 @@ export class PtySession {
      *  writes can be wrapped in ESC[200~..ESC[201~ so the line editor inserts
      *  them verbatim instead of re-rendering per chunk. */
     this._bracketedPaste = false;
+    /** Nushell only: reedline is reading input. Set by the last OSC 133 mark
+     *  seen: 133;B (prompt drawn) makes it true, 133;C (command started) false. */
+    this._nuPromptReady = false;
+    /** Tail of recent output so OSC 133 marks split across chunks are seen. */
+    this._oscCarry = '';
 
     const env = buildSessionEnv(customEnv);
+    /** Nushell only: where exec() leaves the markers for the pre_execution hook (see NU_INIT). */
+    this._nuArmFile = null;
+    if (this.shellType === 'nu') {
+      this._nuArmFile = join(tmpdir(), `smart-terminal-nu-${process.pid}-${randomUUID()}.json`);
+      env.__MCP_ARM_FILE = this._nuArmFile;
+    }
 
     this.process = pty.spawn(shell, shellArgs, {
       name: 'xterm-256color',
@@ -224,6 +251,7 @@ export class PtySession {
     this.process.onData((data) => {
       this.lastActivity = Date.now();
       this._answerTerminalQueries(data);
+      if (this.shellType === 'nu') this._trackNuPrompt(data);
       this._consumePendingEchoData(data);
       this._buffer += data;
       this._totalBytesEmitted += data.length;
@@ -270,6 +298,11 @@ export class PtySession {
       // prompt-shaped last line before touching input; soft timeout keeps
       // exotic prompts working exactly as before.
       banner += await this._waitForPromptShellReady(PSREADLINE_WAIT_MS);
+    } else if (this.shellType === 'nu') {
+      // Input written before reedline takes the terminal is echoed raw by the
+      // kernel (bracketed-paste bytes show up as ^[[200~) — wait for the prompt.
+      await this._waitForNuPrompt(NU_PROMPT_WAIT_MS);
+      banner += this._buffer;
     }
     // Run shell-specific init commands after banner
     await this._initShell();
@@ -308,9 +341,13 @@ export class PtySession {
    * @param {number} [opts.minOutputBytes=1] - Require at least this many bytes before quiet detection
    * @param {Function} [opts.sendNotification] - MCP sendNotification function for progress
    * @param {string|number} [opts.progressToken] - Progress token from client
+   * @param {(text: string) => void} [opts.onOutput] - Live output: receives the
+   *   command's cleaned output (no echo, markers or cwd line) as it arrives, in
+   *   complete lines, then the rest when the command ends or the wait stops.
+   *   Concatenated, the pieces equal the untruncated output.
    * @returns {Promise<{ output: string, exitCode: number|null, cwd: string|null, timedOut: boolean, quietExited?: boolean, hint?: string }>}
    */
-  async exec({ command, timeout = 30000, maxLines = DEFAULT_EXEC_MAX_LINES, maxOutputBytes = DEFAULT_EXEC_MAX_BYTES, quietExitMs, minOutputBytes = 1, sendNotification, progressToken }) {
+  async exec({ command, timeout = 30000, maxLines = DEFAULT_EXEC_MAX_LINES, maxOutputBytes = DEFAULT_EXEC_MAX_BYTES, quietExitMs, minOutputBytes = 1, sendNotification, progressToken, onOutput }) {
     if (this.busy) {
       throw new Error(`Session ${this.id} is busy with a background command. Wait for it to finish, or use terminal_read to check output, or terminal_send_key("ctrl+c") to abort it. For long-running commands (dev servers, watchers) use terminal_run_background instead.`);
     }
@@ -326,21 +363,34 @@ export class PtySession {
     }
 
     this.busy = true;
+    if (this.shellType === 'nu') {
+      try {
+        await this._waitForNuPrompt(NU_PROMPT_WAIT_MS);
+      } catch (err) {
+        this.busy = false;
+        throw err;
+      }
+    }
     this._resetBuffer();
 
     const marker = `__MCP_DONE_${randomUUID().replace(/-/g, '')}__`;
     const cwdMarker = `__MCP_CWD_`;
     const preMarker = `__MCP_PRE_${randomUUID().replace(/-/g, '')}__`;
     const wrappedCommand = this._wrapCommand(command, marker, cwdMarker, preMarker);
+    const stream = onOutput ? this._createOutputStream(onOutput, marker, cwdMarker, preMarker) : null;
 
     try {
+      if (this._nuArmFile) writeFileSync(this._nuArmFile, JSON.stringify({ pre: preMarker, done: marker }), { mode: 0o600 });
+      if (stream) this._dataListeners.push(stream.onData);
       this.process.write(this._wrapPaste(wrappedCommand) + '\r');
+      this._nuPromptReady = false;
       // The echo of the wrapped command can still be streaming when a
       // concurrent/later waitForPattern anchors at the stream end (slow
       // winpty/cmd input echo); remember it so it can be masked.
       this._registerPendingEcho(wrappedCommand + '\r');
 
       const { buffer: raw, reason } = await this._waitForMarker(marker, timeout, quietExitMs, minOutputBytes, sendNotification, progressToken);
+      stream?.flush(raw);
       const markerFound = reason === 'marker';
       const timedOut = reason === 'timeout';
       const quietExited = reason === 'quiet';
@@ -372,7 +422,56 @@ export class PtySession {
       this.busy = false;
       this._pendingMarker = null;
       throw err;
+    } finally {
+      stream?.stop();
     }
+  }
+
+  /**
+   * Live output for exec(): re-parses the buffer (throttled) and hands out the
+   * part of the cleaned output not sent yet. Only complete lines go out while
+   * the command runs, so a line redrawn with \r is sent once, finished.
+   * @param {(text: string) => void} onOutput
+   */
+  _createOutputStream(onOutput, marker, cwdMarker, preMarker) {
+    let sent = '';
+    let timer = null;
+    let stopped = false;
+    const emit = (raw, final) => {
+      const cut = final ? raw : raw.slice(0, raw.lastIndexOf('\n') + 1);
+      if (!cut) return;
+      const { output } = this._parseOutput(cut, marker, cwdMarker, preMarker);
+      if (output.length > sent.length && output.startsWith(sent)) {
+        const piece = output.slice(sent.length);
+        sent = output;
+        try {
+          onOutput(piece);
+        } catch (err) {
+          log('onOutput listener failed:', err);
+        }
+      }
+    };
+    const onData = () => {
+      if (stopped || timer) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!stopped) emit(this._buffer, false);
+      }, STREAM_THROTTLE_MS);
+    };
+    return {
+      onData,
+      flush: (raw) => {
+        clearTimeout(timer);
+        timer = null;
+        emit(raw, true);
+      },
+      stop: () => {
+        stopped = true;
+        clearTimeout(timer);
+        const idx = this._dataListeners.indexOf(onData);
+        if (idx !== -1) this._dataListeners.splice(idx, 1);
+      },
+    };
   }
 
   /**
@@ -781,6 +880,7 @@ export class PtySession {
    * @param {NodeJS.Signals} [signal='SIGTERM']
    */
   kill(signal = 'SIGTERM') {
+    if (this._nuArmFile) rmSync(this._nuArmFile, { force: true });
     if (!this.alive) return;
     const isWindows = this._platform() === 'win32';
     const pid = this.process.pid;
@@ -945,7 +1045,7 @@ export class PtySession {
     if (this.shellType === 'powershell' && PS_HERE_STRING_OPENER.test(command)) {
       return 'Multi-line PowerShell here-strings (@\'...\'@ / @"..."@) are unreliable through the PTY, which feeds the shell line by line (openers get eaten, quotes break parsing). Write the payload to a file instead (terminal_write_file) and reference it: e.g. gh pr create --body-file <path>, or --body "$(Get-Content <path> -Raw)".';
     }
-    if (this.shellType !== 'powershell' && this.shellType !== 'cmd' && HEREDOC_REDIRECT.test(command)) {
+    if (this.shellType !== 'powershell' && this.shellType !== 'cmd' && this.shellType !== 'nu' && HEREDOC_REDIRECT.test(command)) {
       return 'Multi-line heredocs (<<EOF) never terminate through this tool: the completion markers appended after the command land on the closing-delimiter line, so the shell keeps reading the heredoc body forever. Write the payload to a file instead (terminal_write_file) and reference it: e.g. gh pr create --body-file <path>, or command < <path>.';
     }
     return null;
@@ -974,10 +1074,12 @@ export class PtySession {
         ? />> ?$/.test(line)
         : this.shellType === 'cmd'
           ? /More\? ?$/.test(line)
-          : /> ?$/.test(line);
+          : this.shellType === 'nu'
+            ? /::: ?$/.test(line)
+            : /> ?$/.test(line);
       if (isContinuation) {
         const closer = this.shellType === 'cmd' ? 'the closing quote or parenthesis' : 'the closing line';
-        return `The shell is stuck at a continuation prompt (${this.shellType === 'cmd' ? 'More?' : line.slice(-2).trim()}): an unterminated ${this.shellType === 'powershell' ? 'PowerShell statement (here-string, quote, or open block)' : this.shellType === 'cmd' ? 'cmd.exe statement (unclosed quote or block)' : 'quote or heredoc body'}. Send ${closer} with terminal_write, or abort with terminal_send_key("ctrl+c").`;
+        return `The shell is stuck at a continuation prompt (${this.shellType === 'cmd' ? 'More?' : line.slice(-2).trim()}): an unterminated ${this.shellType === 'powershell' ? 'PowerShell statement (here-string, quote, or open block)' : this.shellType === 'cmd' ? 'cmd.exe statement (unclosed quote or block)' : this.shellType === 'nu' ? 'Nushell quote, bracket or block' : 'quote or heredoc body'}. Send ${closer} with terminal_write, or abort with terminal_send_key("ctrl+c").`;
       }
       return null;
     }
@@ -1032,6 +1134,45 @@ export class PtySession {
    * @param {string} text
    * @returns {string}
    */
+  /**
+   * Nushell: follow reedline's OSC 133 marks. The last one in the chunk wins:
+   * 133;B means the prompt is drawn and input goes to the line editor, 133;C
+   * means a command started (the hook's marker can arrive before the next
+   * prompt, so "marker seen" alone does not mean "safe to type").
+   * @param {string} data
+   */
+  _trackNuPrompt(data) {
+    const text = this._oscCarry + data;
+    const ready = text.lastIndexOf(OSC133_PROMPT_READY);
+    const started = text.lastIndexOf(OSC133_COMMAND_START);
+    if (ready !== -1 || started !== -1) this._nuPromptReady = ready > started;
+    this._oscCarry = text.slice(-(OSC133_PROMPT_READY.length - 1));
+  }
+
+  /**
+   * Resolve once reedline shows a prompt, or after `timeoutMs` (soft: a prompt
+   * without OSC 133 must not wedge the session).
+   * @param {number} timeoutMs
+   */
+  _waitForNuPrompt(timeoutMs) {
+    if (this._nuPromptReady) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let timer;
+      const onData = () => {
+        if (!this._nuPromptReady) return;
+        finish(true);
+      };
+      const finish = (ok) => {
+        clearTimeout(timer);
+        const idx = this._dataListeners.indexOf(onData);
+        if (idx !== -1) this._dataListeners.splice(idx, 1);
+        resolve(ok);
+      };
+      this._dataListeners.push(onData);
+      timer = setTimeout(() => finish(false), timeoutMs);
+    });
+  }
+
   _wrapPaste(text) {
     return this._bracketedPaste ? `\x1b[200~${text}\x1b[201~` : text;
   }
@@ -1107,6 +1248,12 @@ export class PtySession {
         // out in one write; no waiting is needed between them.
         return `echo ${preMarker} & ${command}\r` +
           `echo ${marker}_%ERRORLEVEL%__ & echo ${cwdMarker}%CD%__`;
+      case 'nu':
+        // Sent as typed: exec() wrote the markers to the arm file, and the
+        // NU_INIT hooks print them (so echo and error snippets show only the
+        // user's code). The pre_prompt hook's cwd prefix is the fixed
+        // `__MCP_CWD_`, same as cwdMarker.
+        return command;
       default: // bash/zsh
         return `echo "${preMarker}"; ${command}; echo "${marker}_$?__"; echo "${cwdMarker}$(pwd)__"`;
     }
@@ -1154,7 +1301,13 @@ export class PtySession {
    */
   _scanForMarkerLine(marker) {
     const overlap = marker.length + 24;
-    const start = Math.max(0, (this._markerScanCursor || 0) - overlap);
+    const from = Math.max(0, (this._markerScanCursor || 0) - overlap);
+    // Start at the beginning of that line (capped): a slice starting inside an
+    // escape sequence on the marker's line (e.g. Nushell's OSC 7 `…ESC \`
+    // right before the hook's marker) would leave unstrippable text in front
+    // of the marker, and the line-exact match would never fire.
+    const lineStart = this._buffer.lastIndexOf('\n', from - 1) + 1;
+    const start = Math.max(lineStart, from - MARKER_SCAN_LINE_CAP);
     const region = start > 0 ? this._buffer.slice(start) : this._buffer;
     this._markerScanCursor = this._buffer.length;
 
@@ -1186,13 +1339,15 @@ export class PtySession {
       const cleanup = () => {
         clearTimeout(timer);
         clearTimeout(quietTimer);
+        clearTimeout(graceTimer);
         const idx = this._dataListeners.indexOf(onData);
         if (idx !== -1) this._dataListeners.splice(idx, 1);
       };
 
       const timer = setTimeout(() => {
         cleanup();
-        resolve({ buffer: this._buffer, reason: 'timeout' });
+        // The marker already arrived and only the cwd line is late: completed.
+        resolve({ buffer: this._buffer, reason: markerSeen ? 'marker' : 'timeout' });
       }, timeout);
 
       const armQuiet = () => {
@@ -1204,10 +1359,23 @@ export class PtySession {
         }, quietExitMs);
       };
 
+      // The cwd line is written right after the exit-code marker, often in a
+      // separate chunk: resolving on the marker alone returned the previous
+      // cwd (seen on macOS for bash and nu). Wait for it, briefly.
+      let markerSeen = false;
+      let graceTimer;
+      const finishMarker = () => {
+        clearTimeout(graceTimer);
+        cleanup();
+        resolve({ buffer: this._buffer, reason: 'marker' });
+      };
       const checkBuffer = () => {
-        if (this._scanForMarkerLine(marker)) {
-          cleanup();
-          resolve({ buffer: this._buffer, reason: 'marker' });
+        if (!markerSeen && this._scanForMarkerLine(marker)) {
+          markerSeen = true;
+          graceTimer = setTimeout(finishMarker, CWD_LINE_GRACE_MS);
+        }
+        if (markerSeen && CWD_LINE.test(stripAnsi(this._buffer.slice(this._buffer.lastIndexOf(marker))))) {
+          finishMarker();
         }
       };
 

@@ -34,6 +34,9 @@ export function buildShellInvocation(shell, shellArgs, command) {
     case 'cmd':
       // Same quoting Node uses for `shell: true`: cmd strips the outer quotes with /s.
       return { args: ['/d', '/s', '/c', `"${command}"`], windowsVerbatimArguments: true };
+    case 'nu':
+      // The session args (`-e` setup) are for the interactive PTY only.
+      return { args: ['--no-history', '-c', command], windowsVerbatimArguments: false };
     default:
       return { args: [...shellArgs, '-c', command], windowsVerbatimArguments: false };
   }

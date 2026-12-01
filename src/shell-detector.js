@@ -64,7 +64,7 @@ function detectWindowsShell() {
 function detectUnixShell() {
   const userShell = process.env.SHELL;
   if (userShell) {
-    return { shell: userShell, args: [] };
+    return { shell: userShell, args: getShellArgs(userShell) };
   }
 
   if (isAvailable('bash')) {
@@ -101,18 +101,64 @@ export function findAvailableShell(shell) {
  * @returns {string[]}
  */
 export function getShellArgs(shell) {
-  return getShellType(shell) === 'powershell' ? ['-NoLogo', '-NoProfile'] : [];
+  switch (getShellType(shell)) {
+    case 'powershell':
+      return ['-NoLogo', '-NoProfile'];
+    case 'nu':
+      return [...NU_ARGS];
+    default:
+      return [];
+  }
 }
+
+/**
+ * Nushell session setup, run by `nu -e` after the user's config loads.
+ *
+ * A wrapper like bash's `pre; cmd; marker` cannot work in Nushell: an error or
+ * a failing external command aborts the rest of the line, so the marker would
+ * never print. So the command is sent as typed, and two hooks do the work:
+ * PtySession writes `{pre, done}` to the file in `$env.__MCP_ARM_FILE` before
+ * each exec; pre_execution reads and deletes it, prints the pre marker and arms
+ * `$env.__MCP_MARKER`; pre_prompt (which runs after every line, however it
+ * ended) prints the marker with the exit code, then the cwd, and disarms it.
+ * Lines typed with terminal_write find no file and print no markers. OSC 133 is
+ * forced on because PtySession waits for the prompt-ready mark (133;B).
+ */
+export const NU_INIT = [
+  '$env.config.shell_integration.osc133 = true',
+  '$env.config.hooks.pre_execution = ($env.config.hooks.pre_execution? | default [] | append {||',
+  '  let f = ($env.__MCP_ARM_FILE? | default "")',
+  '  if ($f != "" and ($f | path exists)) {',
+  '    let arm = (open --raw $f | from json)',
+  '    rm -f $f',
+  '    $env.__MCP_MARKER = $arm.done',
+  '    print $arm.pre',
+  '  }',
+  '})',
+  '$env.config.hooks.pre_prompt = ($env.config.hooks.pre_prompt? | default [] | append {||',
+  '  if ($env.__MCP_MARKER? != null) {',
+  '    print $"($env.__MCP_MARKER)_($env.LAST_EXIT_CODE)__"',
+  '    print $"__MCP_CWD_($env.PWD)__"',
+  '    hide-env __MCP_MARKER',
+  '  }',
+  '})',
+].join('\n');
+
+/** `--no-history` keeps agent commands out of the user's history file. */
+export const NU_ARGS = ['--no-history', '-e', NU_INIT];
 
 /**
  * Determine the shell type from the shell path/name.
  * @param {string} shell
- * @returns {'powershell' | 'cmd' | 'bash'}
+ * @returns {'powershell' | 'cmd' | 'nu' | 'bash'}
  */
 export function getShellType(shell) {
   const executable = shell.split(/[\\/]/).pop().toLowerCase();
   if (executable.includes('pwsh') || executable.includes('powershell')) {
     return 'powershell';
+  }
+  if (executable === 'nu' || executable === 'nu.exe') {
+    return 'nu';
   }
   if (executable.includes('cmd')) {
     return 'cmd';
