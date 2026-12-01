@@ -177,6 +177,7 @@ An unavailable `SMART_TERMINAL_SHELL` value is ignored, allowing legacy or platf
 Startup arguments match the selected shell:
 
 - **PowerShell (`pwsh` / `powershell`)**: Explicit and pinned sessions start with `-NoLogo -NoProfile`. Windows auto-detection uses the same flags.
+- **Nushell (`nu`)**: Sessions start with `--no-history -e <setup>`. The setup turns on OSC 133 and adds `pre_execution`/`pre_prompt` hooks that print the completion markers, because a Nushell error or failing external command aborts the rest of a line and would swallow a trailing marker. Commands are sent as typed, so error snippets show only your code. Requires Nushell's default line editor (reedline) with OSC 133 support.
 - **Other shells**: `cmd`, `bash`, `zsh`, `fish`, and `sh` start without added arguments.
 
 This prevents PowerShell profiles, aliases, and prompt customization from changing automation behavior between machines.
