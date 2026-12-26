@@ -53,3 +53,21 @@ freeze development; triage happens in the tracking issue.
 4. **Only escalate to a major bump (or `overrides`)** when the fixed minor
    line does not exist — and do it together with a deliberate `SUPPORT_FLOOR`
    bump in `scripts/check-deps.mjs` and this document.
+
+## Background job disk logs
+
+- By default, `BackgroundJobManager` writes rotating job logs to a per-process
+  subdirectory under the OS temp directory (`smart-terminal-mcp-jobs/<pid>`).
+- Disk usage per job is bounded by `maxLogBytes` (default `10 MiB` per file)
+  and `maxLogFiles` (default `2`: active `.log` plus `.log.1` backup).
+- Evicted jobs close and delete their rotated log files. Callers can also opt
+  in to shutdown deletion via `cleanupLogsOnStop: true` or
+  `stopAll({ cleanupLogs: true })` / `destroyAll({ cleanupLogs: true })`, and
+  default per-process log directories belonging to dead processes are swept
+  after `staleLogTtlMs` (default 24 hours).
+- **Windows ACL note:** POSIX `0o700` / `0o600` file and directory modes are
+  ignored on Windows NTFS. Access control for job logs on Windows relies on the
+  per-user `%TEMP%` directory ACLs, and plaintext command output (potentially
+  containing secrets) persists on disk until eviction, explicit cleanup, or TTL
+  sweep. Callers handling sensitive commands should pass `logDir: null` or
+  `maxLogBytes: 0` (or `null`) to disable disk logging.
