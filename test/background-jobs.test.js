@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { BackgroundJobManager, buildShellInvocation } from '../src/background-jobs.js';
+import { SessionManager } from '../src/session-manager.js';
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'stm-bg-jobs-test-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => rmSync(dir, { recursive: true, force: true }));
+}
 
 function createMockChild() {
   const child = new EventEmitter();
@@ -176,4 +187,169 @@ test('waitUntilExit returns timeout status while the job is still running', asyn
   assert.equal(result.reason, 'timeout');
   assert.equal(result.alive, true);
   assert.equal(result.exitCode, null);
+});
+
+test('BackgroundJobManager disables disk logging when maxLogBytes is 0 or null', async () => {
+  await withTempDir(async (dir) => {
+    for (const maxLogBytes of [0, null]) {
+      const child = createMockChild();
+      const manager = new BackgroundJobManager({
+        spawn: () => {
+          setTimeout(() => child.emit('spawn'), 1);
+          return child;
+        },
+        detectShell: () => ({ shell: 'sh', args: [] }),
+        resolveCwd: async () => '/',
+        logDir: dir,
+        maxLogBytes,
+      });
+
+      const job = await manager.start({ command: 'echo disabled' });
+      assert.equal(job.logPath, null);
+      child.stdout.emit('data', 'hello');
+      child.emit('close', 0, null);
+    }
+  });
+});
+
+test('BackgroundJobManager scopes default logDir per process', async () => {
+  const child = createMockChild();
+  const manager = new BackgroundJobManager({
+    spawn: () => {
+      setTimeout(() => child.emit('spawn'), 1);
+      return child;
+    },
+    detectShell: () => ({ shell: 'sh', args: [] }),
+    resolveCwd: async () => '/',
+    staleLogTtlMs: null,
+    cleanupLogsOnStop: true,
+  });
+
+  const job = await manager.start({ command: 'echo isolated' });
+  try {
+    assert.ok(job.logPath);
+    const pidDir = dirname(job.logPath);
+    assert.equal(basename(pidDir), String(process.pid));
+    assert.equal(basename(dirname(pidDir)), 'smart-terminal-mcp-jobs');
+  } finally {
+    child.emit('close', 0, null);
+    manager.stopAll();
+  }
+});
+
+test('BackgroundJobManager rotates job logs and keeps job output intact', async () => {
+  await withTempDir(async (dir) => {
+    const child = createMockChild();
+    const manager = new BackgroundJobManager({
+      spawn: () => {
+        setTimeout(() => child.emit('spawn'), 1);
+        return child;
+      },
+      detectShell: () => ({ shell: 'sh', args: [] }),
+      resolveCwd: async () => '/',
+      logDir: dir,
+      maxLogBytes: 10,
+      maxLogFiles: 2,
+    });
+
+    const job = await manager.start({ command: 'echo spam' });
+    const logPath = job.logPath;
+    assert.ok(logPath);
+
+    child.stdout.emit('data', '1234567890');
+    child.stdout.emit('data', 'abcdef');
+    child.stdout.emit('data', 'ABCDEFGH');
+    child.emit('close', 0, null);
+
+    assert.equal(readFileSync(`${logPath}.1`, 'utf8'), 'abcdef');
+    assert.equal(readFileSync(logPath, 'utf8'), 'ABCDEFGH');
+    assert.equal(job.read().output, '1234567890abcdefABCDEFGH');
+  });
+});
+
+test('BackgroundJobManager deletes rotated logs when evicting oldest finished job', async () => {
+  await withTempDir(async (dir) => {
+    const manager = new BackgroundJobManager({
+      spawn: () => {
+        const child = createMockChild();
+        setTimeout(() => child.emit('spawn'), 1);
+        return child;
+      },
+      detectShell: () => ({ shell: 'sh', args: [] }),
+      resolveCwd: async () => '/',
+      logDir: dir,
+      maxJobs: 1,
+      maxLogBytes: 5,
+      maxLogFiles: 2,
+    });
+
+    const job1 = await manager.start({ command: '1' });
+    const job1LogPath = job1.logPath;
+    job1._child.stdout.emit('data', '12345');
+    job1._child.stdout.emit('data', '6789');
+    job1._child.emit('close', 0, null);
+
+    assert.equal(existsSync(job1LogPath), true);
+    assert.equal(existsSync(`${job1LogPath}.1`), true);
+
+    const job2 = await manager.start({ command: '2' });
+    assert.equal(existsSync(job1LogPath), false);
+    assert.equal(existsSync(`${job1LogPath}.1`), false);
+    assert.equal(job1.logPath, null);
+    assert.equal(existsSync(job2.logPath), true);
+
+    job2._child.emit('close', 0, null);
+  });
+});
+
+test('BackgroundJobManager cleans up log files on spawn failure', async () => {
+  await withTempDir(async (dir) => {
+    let createdFiles = [];
+    const manager = new BackgroundJobManager({
+      spawn: () => {
+        const child = createMockChild();
+        setTimeout(() => child.emit('error', new Error('ENOENT')), 1);
+        return child;
+      },
+      detectShell: () => ({ shell: 'sh', args: [] }),
+      resolveCwd: async () => '/',
+      logDir: dir,
+    });
+
+    await assert.rejects(() => manager.start({ command: 'missing' }), /Failed to start background job/);
+    const { readdirSync } = await import('node:fs');
+    createdFiles = readdirSync(dir);
+    assert.deepEqual(createdFiles, []);
+  });
+});
+
+test('stopAll and SessionManager.destroyAll support opt-in log cleanup', async () => {
+  await withTempDir(async (dir) => {
+    const child = createMockChild();
+    const jobs = new BackgroundJobManager({
+      spawn: () => {
+        setTimeout(() => child.emit('spawn'), 1);
+        return child;
+      },
+      detectShell: () => ({ shell: 'sh', args: [] }),
+      resolveCwd: async () => '/',
+      killTree: () => ({ ok: true }),
+      logDir: dir,
+    });
+    const manager = new SessionManager({ jobs });
+
+    const job = await manager.jobs.start({ command: 'sleep 10' });
+    const logPath = job.logPath;
+    child.stdout.emit('data', 'hello');
+    assert.equal(existsSync(logPath), true);
+
+    // Default stopAll preserves logs.
+    jobs.stopAll();
+    assert.equal(existsSync(logPath), true);
+
+    // Explicit cleanupLogs removes them.
+    manager.destroyAll({ cleanupLogs: true });
+    assert.equal(existsSync(logPath), false);
+    assert.equal(job.logPath, null);
+  });
 });

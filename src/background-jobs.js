@@ -1,7 +1,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { createWriteStream, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { stripAnsi } from './ansi.js';
@@ -10,15 +10,35 @@ import { log } from './logger.js';
 import { killProcessTree } from './process-tree.js';
 import { buildSessionEnv, WAIT_PATTERN_FLAGS } from './pty-session.js';
 import { compileUserRegex } from './regex-utils.js';
+import {
+  DEFAULT_MAX_LOG_BYTES,
+  DEFAULT_MAX_LOG_FILES,
+  DEFAULT_STALE_LOG_TTL_MS,
+  LOG_DIR_MODE,
+  normalizeMaxLogBytes,
+  normalizeMaxLogFiles,
+  normalizeStaleLogTtlMs,
+  removeEmptyDir,
+  RotatingFileLog,
+  sweepStaleLogDirs,
+} from './rotating-log.js';
 import { detectShell as defaultDetectShell, getShellType } from './shell-detector.js';
 
+export { DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_FILES, DEFAULT_STALE_LOG_TTL_MS };
 export const MAX_BACKGROUND_JOBS = 10;
 export const DEFAULT_JOB_READ_MAX_LINES = 200;
 const MAX_JOB_BUFFER_CHARS = 1024 * 1024; // 1MB of retained output per job
 const LOG_DIR_NAME = 'smart-terminal-mcp-jobs';
-const LOG_DIR_MODE = 0o700;
-const LOG_FILE_MODE = 0o600;
 const JOB_ID_LENGTH = 8;
+
+function disposeLogStream(logStream) {
+  if (!logStream) return;
+  if (typeof logStream.cleanup === 'function') {
+    logStream.cleanup();
+  } else {
+    logStream.end?.();
+  }
+}
 
 /**
  * Build the argv that runs `command` through the given shell.
@@ -59,9 +79,9 @@ export class BackgroundJob extends EventEmitter {
    * @param {string} opts.id
    * @param {string} opts.command
    * @param {string} opts.cwd
-   * @param {string} opts.logPath
+   * @param {string | null} opts.logPath
    * @param {import('node:child_process').ChildProcess} opts.child
-   * @param {import('node:fs').WriteStream | null} opts.logStream
+   * @param {RotatingFileLog | import('node:fs').WriteStream | null} opts.logStream
    */
   constructor({ id, command, cwd, logPath, child, logStream }) {
     super();
@@ -106,6 +126,13 @@ export class BackgroundJob extends EventEmitter {
     this.signal = signal;
     this._logStream?.end();
     this.emit('exit');
+  }
+
+  /** Close the log handle and delete any rotated disk log files for this job. */
+  cleanupLogs() {
+    disposeLogStream(this._logStream);
+    this._logStream = null;
+    this.logPath = null;
   }
 
   /**
@@ -222,7 +249,18 @@ export class BackgroundJobManager {
    * @param {() => { shell: string, args: string[] }} [deps.detectShell]
    * @param {(cwd?: string) => Promise<string>} [deps.resolveCwd]
    * @param {(pid: number) => { ok: boolean, reason?: string }} [deps.killTree]
-   * @param {string | null} [deps.logDir] - null disables log files
+   * @param {string | null} [deps.logDir] - Directory for job logs. Defaults to a per-process
+   *   subdirectory `<tmpdir>/smart-terminal-mcp-jobs/<pid>`. Pass `null` to disable disk logging.
+   *   Note: POSIX `0o700`/`0o600` modes do not enforce NTFS ACLs on Windows, where access control
+   *   relies on the per-user temp directory ACLs.
+   * @param {number | null} [deps.maxLogBytes] - Max bytes per log file before rotation
+   *   (default 10 MiB; total per job is bounded to `maxLogBytes * maxLogFiles`).
+   *   Pass `0` or `null` to disable disk logging.
+   * @param {number} [deps.maxLogFiles] - Total retained files per job including active `.log`
+   *   (default 2: `.log` and `.log.1`).
+   * @param {boolean} [deps.cleanupLogsOnStop] - Delete job log files during `stopAll()` (default false).
+   * @param {number | null} [deps.staleLogTtlMs] - Sweep dead-process default log dirs older than this
+   *   TTL on first log open (default 24h; `0` or `null` disables). Ignored for custom `logDir`.
    * @param {number} [deps.maxJobs]
    */
   constructor({
@@ -230,14 +268,25 @@ export class BackgroundJobManager {
     detectShell = defaultDetectShell,
     resolveCwd = async (cwd) => resolvePath(cwd ?? process.cwd()),
     killTree = (pid) => killProcessTree(pid),
-    logDir = join(tmpdir(), LOG_DIR_NAME),
+    logDir,
+    maxLogBytes,
+    maxLogFiles,
+    cleanupLogsOnStop = false,
+    staleLogTtlMs,
     maxJobs = MAX_BACKGROUND_JOBS,
   } = {}) {
     this._spawn = spawn;
     this._detectShell = detectShell;
     this._resolveCwd = resolveCwd;
     this._killTree = killTree;
-    this._logDir = logDir;
+    this._ownsDefaultLogDir = logDir === undefined;
+    this._logRootDir = this._ownsDefaultLogDir ? join(tmpdir(), LOG_DIR_NAME) : null;
+    this._logDir = this._ownsDefaultLogDir ? join(this._logRootDir, String(process.pid)) : logDir;
+    this._maxLogBytes = normalizeMaxLogBytes(maxLogBytes);
+    this._maxLogFiles = normalizeMaxLogFiles(maxLogFiles);
+    this._cleanupLogsOnStop = Boolean(cleanupLogsOnStop);
+    this._staleLogTtlMs = normalizeStaleLogTtlMs(staleLogTtlMs);
+    this._staleLogsSwept = false;
     this._maxJobs = maxJobs;
     this._shell = null;
     /** @type {Map<string, BackgroundJob>} */
@@ -277,7 +326,7 @@ export class BackgroundJobManager {
       try {
         await once(child, 'spawn');
       } catch (err) {
-        logStream?.end();
+        disposeLogStream(logStream);
         throw new Error(`Failed to start background job: ${err.message}`);
       }
 
@@ -321,10 +370,21 @@ export class BackgroundJobManager {
     return [...this._jobs.values()].map((job) => job.getInfo());
   }
 
-  /** Kill every running job (graceful shutdown). Synchronous. */
-  stopAll() {
+  /**
+   * Kill every running job (graceful shutdown). Synchronous.
+   * @param {{ cleanupLogs?: boolean }} [opts]
+   */
+  stopAll({ cleanupLogs = this._cleanupLogsOnStop } = {}) {
     for (const job of this._jobs.values()) {
       this._terminate(job, false);
+    }
+    if (cleanupLogs) {
+      for (const job of this._jobs.values()) {
+        job.cleanupLogs();
+      }
+      if (this._ownsDefaultLogDir && this._logDir) {
+        removeEmptyDir(this._logDir);
+      }
     }
   }
 
@@ -346,6 +406,7 @@ export class BackgroundJobManager {
       throw new Error(`Maximum ${this._maxJobs} background jobs running or starting. Stop one with terminal_job first.`);
     }
     this._jobs.delete(oldestFinished.id);
+    oldestFinished.cleanupLogs();
   }
 
   _getShell() {
@@ -361,18 +422,32 @@ export class BackgroundJobManager {
     return id;
   }
 
-  /** Open a private per-job log file. Logging is best-effort, never fatal. */
+  /** Open a bounded rotating per-job log file. Logging is best-effort, never fatal. */
   _openLog(id) {
-    if (!this._logDir) return { logPath: null, logStream: null };
+    if (!this._logDir || this._maxLogBytes === null) return { logPath: null, logStream: null };
+    this._sweepStaleLogsOnce();
     try {
       mkdirSync(this._logDir, { recursive: true, mode: LOG_DIR_MODE });
       const logPath = join(this._logDir, `${id}.log`);
-      const logStream = createWriteStream(logPath, { flags: 'a', mode: LOG_FILE_MODE });
-      logStream.on('error', (err) => log(`Background job ${id} log error: ${err.message}`));
+      const logStream = new RotatingFileLog({
+        id,
+        logPath,
+        maxBytes: this._maxLogBytes,
+        maxFiles: this._maxLogFiles,
+      });
+      if (!logStream.open()) {
+        return { logPath: null, logStream: null };
+      }
       return { logPath, logStream };
     } catch (err) {
       log(`Background job ${id}: cannot open log file (${err.message})`);
       return { logPath: null, logStream: null };
     }
+  }
+
+  _sweepStaleLogsOnce() {
+    if (this._staleLogsSwept || !this._logRootDir || this._staleLogTtlMs === null) return;
+    this._staleLogsSwept = true;
+    sweepStaleLogDirs(this._logRootDir, { ttlMs: this._staleLogTtlMs });
   }
 }

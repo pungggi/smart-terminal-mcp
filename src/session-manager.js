@@ -106,13 +106,14 @@ export class SessionManager {
 
   /**
    * Kill all sessions and background jobs (for graceful shutdown).
+   * @param {{ cleanupLogs?: boolean }} [opts]
    */
-  destroyAll() {
+  destroyAll({ cleanupLogs } = {}) {
     for (const session of this._sessions.values()) {
       session.kill();
     }
     this._sessions.clear();
-    this.jobs.stopAll();
+    this.jobs.stopAll(cleanupLogs === undefined ? undefined : { cleanupLogs });
     clearInterval(this._cleanupTimer);
   }
 
